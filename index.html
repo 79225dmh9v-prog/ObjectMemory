@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b0f14">
+<link rel="manifest" href="manifest.webmanifest">
+<title>ObjectMemory v0.2</title>
+<style>
+:root{--bg:#0b0f14;--card:#121922;--line:#243345;--text:#eef5ff;--muted:#91a3b7;--accent:#58d0ff;--ok:#79e2a8;--bad:#ff8b8b}
+*{box-sizing:border-box} body{margin:0;background:linear-gradient(#0a0f14,#111923);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif}
+.wrap{max-width:900px;margin:auto;padding:18px} h1{margin:4px 0;font-size:28px}.sub{color:var(--muted);margin:0 0 16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:14px;margin-bottom:14px}
+.camera{position:relative;aspect-ratio:4/3;background:#000;border-radius:14px;overflow:hidden}
+video,canvas,img.preview{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}canvas{pointer-events:none}
+.row{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}button,input{font:inherit}
+button{border:0;border-radius:12px;padding:12px 14px;font-weight:700;background:var(--accent);color:#04202b}
+.secondary{background:#1b2b3d;color:var(--text);border:1px solid var(--line)}
+.danger{background:#351c22;color:#ffd8df;border:1px solid #66323d}
+input{width:100%;padding:12px;border-radius:12px;border:1px solid var(--line);background:#0c141d;color:var(--text)}
+label{display:block;color:var(--muted);font-size:13px;margin:0 0 6px}
+.status,.hint,small{color:var(--muted);font-size:13px}.ok{color:var(--ok)}.bad{color:var(--bad)}
+.pill{display:inline-block;background:#163044;color:#c4efff;border-radius:999px;padding:5px 9px;margin:4px 4px 0 0;font-size:13px}
+.mem,.result{background:#0c141d;border:1px solid var(--line);border-radius:12px;padding:11px;margin-top:8px}.mem b{display:block}
+.grid{display:grid;gap:14px}@media(min-width:760px){.grid{grid-template-columns:1.2fr .8fr}}
+.filelabel{display:inline-block;background:#1b2b3d;color:var(--text);border:1px solid var(--line);border-radius:12px;padding:12px 14px;font-weight:700}
+#fileInput{display:none}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>ObjectMemory <span style="color:#58d0ff">v0.2</span></h1>
+<p class="sub">Tu primera memoria visual de objetos. El historial se guarda solo en este dispositivo.</p>
+
+<div class="grid">
+<section class="card">
+<div class="camera">
+<video id="video" playsinline muted></video>
+<img id="photoPreview" class="preview" style="display:none" alt="Foto seleccionada">
+<canvas id="overlay"></canvas>
+</div>
+
+<div class="row">
+<button id="cameraBtn">📷 Iniciar cámara</button>
+<button id="scanBtn" class="secondary">🔎 Escanear cámara</button>
+<label class="filelabel" for="fileInput">🖼️ Tomar/Subir foto</label>
+<input id="fileInput" type="file" accept="image/*" capture="environment">
+</div>
+
+<p id="status" class="status">Preparando detector...</p>
+
+<label for="location">¿Dónde estás escaneando?</label>
+<input id="location" value="Mi escritorio" placeholder="Ej. sala, cocina, escritorio">
+
+<div style="margin-top:14px">
+<label>Objetos encontrados</label>
+<div id="detected"><span class="pill">Ninguno todavía</span></div>
+</div>
+</section>
+
+<section class="card">
+<label for="search">¿Dónde está mi...?</label>
+<input id="search" placeholder="Ej. mochila, botella, celular">
+<div class="row"><button id="findBtn">Buscar objeto</button></div>
+<div id="answer" class="result">Aún no has buscado nada.</div>
+
+<h3>Memoria reciente</h3>
+<div id="memory"></div>
+<div class="row"><button id="clearBtn" class="danger">Borrar memoria</button></div>
+</section>
+</div>
+
+<section class="card">
+<b>Privacidad del prototipo</b>
+<p class="hint">Las ubicaciones y detecciones se guardan con LocalStorage en tu propio navegador. Esta versión no sube tu historial a una cuenta ni a una base de datos.</p>
+</section>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3"></script>
+<script>
+const $=id=>document.getElementById(id);
+const video=$('video'), overlay=$('overlay'), ctx=overlay.getContext('2d'), preview=$('photoPreview');
+let model=null,stream=null,busy=false;
+
+const aliases={"backpack":"mochila","bottle":"botella","cell phone":"celular","remote":"control remoto",
+"handbag":"bolso","book":"libro","cup":"taza","laptop":"laptop","mouse":"mouse","keyboard":"teclado",
+"chair":"silla","tv":"televisor","clock":"reloj","scissors":"tijeras","toothbrush":"cepillo de dientes",
+"sports ball":"pelota","umbrella":"paraguas","person":"persona","potted plant":"planta","dining table":"mesa"};
+
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#039;"}[c]));
+const tr=s=>aliases[s]||s;
+const readMem=()=>{try{return JSON.parse(localStorage.getItem("objectMemoryV02")||"{}")}catch{return{}}};
+const saveMem=m=>{localStorage.setItem("objectMemoryV02",JSON.stringify(m));renderMem()};
+
+function renderMem(){
+ const items=Object.entries(readMem()).sort((a,b)=>b[1].time-a[1].time).slice(0,15);
+ $('memory').innerHTML=items.length?items.map(([n,i])=>`<div class="mem"><b>${esc(n)}</b><small>${esc(i.location)} · ${new Date(i.time).toLocaleString()} · ${Math.round(i.confidence*100)}%</small></div>`).join(""):"<small>No hay objetos guardados.</small>";
+}
+
+async function ensureModel(){
+ if(model)return true;
+ try{$('status').textContent="Cargando inteligencia visual...";model=await cocoSsd.load();$('status').innerHTML='<span class="ok">Detector listo.</span>';return true}
+ catch(e){$('status').innerHTML='<span class="bad">No pude cargar el detector. Revisa tu conexión a internet.</span>';return false}
+}
+
+async function startCamera(){
+ if(!await ensureModel())return;
+ try{
+  stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:"environment"}},audio:false});
+  video.srcObject=stream;await video.play();preview.style.display="none";video.style.display="block";
+  $('status').innerHTML='<span class="ok">Cámara activa. Pulsa “Escanear cámara”.</span>';
+ }catch(e){
+  $('status').innerHTML='<span class="bad">Safari no dio acceso a la cámara. Usa “Tomar/Subir foto” o revisa el permiso de Cámara del sitio.</span>';
+ }
+}
+
+function draw(preds,w,h){
+ overlay.width=w;overlay.height=h;ctx.clearRect(0,0,w,h);
+ preds.forEach(p=>{const[x,y,bw,bh]=p.bbox;ctx.strokeStyle="#58d0ff";ctx.lineWidth=4;ctx.strokeRect(x,y,bw,bh);
+ ctx.fillStyle="#58d0ff";ctx.font="18px -apple-system,Arial";ctx.fillText(`${tr(p.class)} ${Math.round(p.score*100)}%`,x+4,Math.max(20,y-6));});
+}
+
+function remember(preds){
+ const useful=preds.filter(p=>p.score>=.45);
+ if(!useful.length){$('detected').innerHTML='<span class="pill">No reconocí objetos</span>';$('status').textContent="Escaneo terminado sin detecciones confiables.";return}
+ $('detected').innerHTML=useful.map(p=>`<span class="pill">${esc(tr(p.class))} ${Math.round(p.score*100)}%</span>`).join("");
+ const m=readMem(),loc=$('location').value.trim()||"Ubicación sin nombre",now=Date.now();
+ useful.forEach(p=>{const n=tr(p.class).toLowerCase();m[n]={location:loc,time:now,confidence:p.score}});
+ saveMem(m);$('status').innerHTML='<span class="ok">Objetos guardados en memoria.</span>';
+}
+
+async function scanCamera(){
+ if(busy)return;if(!await ensureModel())return;
+ if(!video.srcObject){$('status').textContent="Primero inicia la cámara.";return}
+ busy=true;$('status').textContent="Analizando cámara...";
+ try{const p=await model.detect(video);draw(p,video.videoWidth,video.videoHeight);remember(p)}
+ catch(e){$('status').innerHTML='<span class="bad">No pude analizar la cámara.</span>'}busy=false;
+}
+
+$('fileInput').addEventListener('change',async e=>{
+ const f=e.target.files&&e.target.files[0];if(!f||!await ensureModel())return;
+ const url=URL.createObjectURL(f);preview.src=url;preview.style.display="block";video.style.display="none";
+ await new Promise(r=>preview.onload=r);
+ $('status').textContent="Analizando foto...";
+ try{const p=await model.detect(preview);draw(p,preview.naturalWidth,preview.naturalHeight);remember(p)}
+ catch(e){$('status').innerHTML='<span class="bad">No pude analizar esta foto.</span>'}
+});
+
+function find(){
+ const q=$('search').value.trim().toLowerCase();if(!q){$('answer').textContent="Escribe el nombre de un objeto.";return}
+ const m=readMem();const k=Object.keys(m).find(x=>x===q||x.includes(q)||q.includes(x));
+ if(!k){$('answer').innerHTML=`<span class="bad">Todavía no recuerdo haber visto “${esc(q)}”.</span>`;return}
+ const i=m[k],mins=Math.floor((Date.now()-i.time)/60000),ago=mins<1?"hace menos de un minuto":`hace ${mins} minuto${mins===1?"":"s"}`;
+ $('answer').innerHTML=`<b>${esc(k)}</b><br>Última vez visto en <b>${esc(i.location)}</b>, ${ago}.<br><small>Confianza: ${Math.round(i.confidence*100)}%</small>`;
+}
+
+$('cameraBtn').onclick=startCamera;$('scanBtn').onclick=scanCamera;$('findBtn').onclick=find;
+$('search').addEventListener('keydown',e=>{if(e.key==="Enter")find()});
+$('clearBtn').onclick=()=>{localStorage.removeItem("objectMemoryV02");renderMem();$('answer').textContent="Memoria borrada."};
+
+ensureModel();renderMem();
+if("serviceWorker" in navigator){navigator.serviceWorker.register("./sw.js").catch(()=>{})}
+</script>
+</body>
+</html>
